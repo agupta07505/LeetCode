@@ -23,12 +23,22 @@ const contestTypeOptions = [...document.querySelectorAll('.contest-option')];
 
 function setContestType(type) {
   const value = type === 'biweekly' ? 'biweekly' : 'weekly';
+  const isBiweekly = value === 'biweekly';
   contestTypeInput.value = value;
   contestTypeOptions.forEach(button => {
     const active = button.dataset.contestType === value;
     button.classList.toggle('is-active', active);
     button.setAttribute('aria-pressed', String(active));
   });
+  const eyebrow = document.querySelector('#hero-eyebrow');
+  const heroCopy = document.querySelector('#hero-copy');
+  const searchCard = document.querySelector('#search-card');
+  const contestHelp = document.querySelector('#contest-help');
+  if (eyebrow) eyebrow.textContent = isBiweekly ? 'BIWEEKLY CONTESTS' : 'WEEKLY CONTESTS';
+  if (heroCopy) heroCopy.textContent = `Enter a ${value} contest number and a LeetCode username to find their rank, score, and finish time.`;
+  if (searchCard) searchCard.setAttribute('aria-label', `Search ${value} contest rankings`);
+  contestInput.placeholder = isBiweekly ? '198' : '522';
+  if (contestHelp) contestHelp.textContent = `Example: ${isBiweekly ? '198' : '522'}`;
 }
 
 function hideOutcomes() {
@@ -39,7 +49,7 @@ function hideOutcomes() {
 
 function setSearching(isSearching) {
   searchButton.disabled = isSearching;
-  buttonLabel.textContent = isSearching ? 'Searching…' : 'Search ranking';
+  buttonLabel.textContent = isSearching ? 'Searching…' : 'Search';
   contestTypeInput.disabled = isSearching;
   contestTypeOptions.forEach(button => { button.disabled = isSearching; });
   contestInput.disabled = isSearching;
@@ -81,14 +91,36 @@ function renderResult(result) {
   document.querySelector('#result-score').textContent = result.score == null ? '—' : formatNumber(result.score);
   document.querySelector('#result-time').textContent = formatDuration(result.finishTime);
   document.querySelector('#result-contest').textContent = (result.contestTitle || `Contest ${result.contest}`).replace(' Contest ', ' #');
+  document.querySelector('#result-contest-type').textContent = result.contestType === 'biweekly' ? 'biweekly' : 'weekly';
   document.querySelector('#result-total').textContent = formatNumber(result.totalParticipants);
-  document.querySelector('#result-context').textContent = `Leaderboard row located on page ${formatNumber(result.page)}.`;
-  document.querySelector('#source-badge').textContent = result.source === 'contest history' ? 'CONTEST HISTORY' : (result.source === 'global leaderboard' ? 'LIVE LEADERBOARD' : 'MIRROR FALLBACK');
+  let context = result.page != null
+    ? `Leaderboard row located on page ${formatNumber(result.page)}.`
+    : 'Official contest history rank (exact leaderboard page not verified).';
+  if (result.page != null && result.historyRank && Number(result.historyRank) !== Number(result.rank)) {
+    context += ` Official history rank: ${formatNumber(result.historyRank)}.`;
+  }
+  document.querySelector('#result-context').textContent = context;
+  const sourceBadge = document.querySelector('#source-badge');
+  const isLive = result.source === 'global leaderboard' || result.source === 'contest history + leaderboard';
+  sourceBadge.classList.remove('is-cached', 'is-mirror', 'is-history');
+  if (result.source === 'contest history') {
+    sourceBadge.textContent = 'CONTEST HISTORY';
+    sourceBadge.classList.add('is-history');
+  } else if (result.source === 'cached index') {
+    sourceBadge.textContent = 'CACHED INDEX';
+    sourceBadge.classList.add('is-cached');
+  } else if (isLive) {
+    sourceBadge.textContent = 'LIVE LEADERBOARD';
+  } else {
+    sourceBadge.textContent = 'MIRROR FALLBACK';
+    sourceBadge.classList.add('is-mirror');
+  }
 
   const profileLink = document.querySelector('#profile-link');
   profileLink.href = result.profileUrl;
   const rankingLink = document.querySelector('#ranking-link');
   rankingLink.href = result.rankingUrl;
+  rankingLink.textContent = result.page != null ? 'Open ranking page ↗' : 'Open contest rankings ↗';
   resultPanel.hidden = false;
 }
 
@@ -153,8 +185,10 @@ function cancelSearch() {
   }
   searchFinished = true;
   setSearching(false);
+  statusPanel.hidden = false;
   setStatus('Search cancelled', 'Enter another contest and username whenever you are ready.');
-  window.setTimeout(() => { if (searchFinished) statusPanel.hidden = true; }, 800);
+  cancelButton.textContent = 'Close';
+  window.setTimeout(() => { if (searchFinished) statusPanel.hidden = true; }, 1200);
 }
 
 function beginSearch(type, contest, username) {
@@ -205,15 +239,16 @@ function beginSearch(type, contest, username) {
 
   activeSource.addEventListener('not_found', event => {
     const data = JSON.parse(event.data);
-    document.querySelector('#not-found-title').textContent = `No match for ${data.username}`;
+    document.querySelector('#not-found-title').textContent = `No match for ${data.username} in ${contestLabel} #${data.contest || contest}`;
     notFoundPanel.hidden = false;
     progressBar.style.width = '100%';
     progressCaption.textContent = 'Leaderboard scan complete.';
   });
 
   activeSource.addEventListener('error', event => {
+    if (!event.data) return;
     let data = {};
-    try { data = JSON.parse(event.data); } catch { /* browser connection error */ }
+    try { data = JSON.parse(event.data); } catch { return; }
     if (!searchFinished) showError(data.message || 'The leaderboard could not be reached right now.');
   });
 

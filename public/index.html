@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#f6f7f9" />
-  <title>Contest Rank — LeetCode Weekly Contest Search</title>
-  <link rel="stylesheet" href="/styles.css?v=2" />
+  <title>Contest Rank — LeetCode Contest Search</title>
+  <link rel="stylesheet" href="/styles.css?v=3" />
 </head>
 <body>
   <div class="page-shell">
@@ -19,12 +19,12 @@
 
     <main>
       <section class="hero">
-        <div class="eyebrow">WEEKLY CONTESTS</div>
+        <div id="hero-eyebrow" class="eyebrow">WEEKLY CONTESTS</div>
         <h1>Search a contest<br /><span>by username.</span></h1>
-        <p class="hero-copy">Enter a weekly contest number and a LeetCode username to find their rank, score, and finish time.</p>
+        <p id="hero-copy" class="hero-copy">Enter a weekly contest number and a LeetCode username to find their rank, score, and finish time.</p>
       </section>
 
-      <section class="search-card" aria-label="Search weekly contest rankings">
+      <section id="search-card" class="search-card" aria-label="Search weekly contest rankings">
         <div class="card-topline">
           <div>
             <span class="section-kicker">SEARCH</span>
@@ -111,10 +111,10 @@
             <strong id="result-time">—</strong>
             <span class="metric-note">after start</span>
           </div>
-          <div class="metric">
+          <div class="metric metric-contest">
             <span class="metric-label">CONTEST</span>
             <strong id="result-contest">—</strong>
-            <span class="metric-note">weekly</span>
+            <span id="result-contest-type" class="metric-note">weekly</span>
           </div>
         </div>
         <div class="result-footer">
@@ -169,6 +169,6 @@
       <a href="https://leetcode.com/contest/" target="_blank" rel="noreferrer">Open LeetCode contests ↗</a>
     </footer>
   </div>
-  <script src="/app.js?v=5"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>

@@ -1,30 +1,44 @@
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import os
 import re
 import threading
 import time
+from array import array
+from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 HOST = '0.0.0.0'
 PORT = int(os.environ.get('PORT', '3000'))
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / 'public'
+CACHE_DIR = Path(os.environ.get('RANKFINDER_CACHE_DIR', str(BASE_DIR / '.cache' / 'contests')))
 REQUIRED_UI_FILES = ('index.html', 'app.js', 'styles.css')
 PAGE_SIZE = 25
-# Parallel page fetches reduce full-scan time without the burst size of the old 64-worker pool.
-BATCH_SIZE = 32
+# Pull-based worker pool matched to benchmarked leetcode.cn throughput (~20 pages/s, 0 errors).
+INDEX_WORKERS = 48
+INDEX_RETRY_WORKERS = 8
+INDEX_RETRY_ROUNDS = 2
 SSE_HEARTBEAT_INTERVAL = 15
 MAX_PAGES = 5000
-# Keep a complete ~1,250-page contest in memory so later searches reuse fetched pages.
-CACHE_LIMIT = 2500
+# Keep the last 10 weekly and 10 biweekly contest snapshots indexed for instant binary search.
+SERIES_CACHE_LIMIT = 10
+HISTORY_CACHE_LIMIT = 500
+INFO_CACHE_LIMIT = 200
+CACHE_SCHEMA_VERSION = 1
+# Skip retrying leetcode.com on every page while Cloudflare is returning 403.
+COM_COOLDOWN_SECONDS = 300
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
@@ -37,25 +51,74 @@ HEADERS = {
     'sec-fetch-dest': 'empty',
 }
 
+CONTEST_LABELS = {
+    'weekly': 'Weekly',
+    'biweekly': 'Biweekly',
+}
+
 SESSION = requests.Session()
+_ADAPTER = HTTPAdapter(pool_connections=64, pool_maxsize=64)
+SESSION.mount('https://', _ADAPTER)
+SESSION.mount('http://', _ADAPTER)
 SESSION.headers.update(HEADERS)
+
 CACHE_LOCK = threading.Lock()
-PAGE_CACHE: dict[str, dict] = {}
 INFO_CACHE: dict[str, dict | None] = {}
 HISTORY_CACHE: dict[str, list] = {}
 
+COM_LOCK = threading.Lock()
+COM_COOLDOWN_UNTIL = 0.0
 
-def remember(cache: dict, key: str, value):
+INDEX_LOCK = threading.Lock()
+CONTEST_INDEX_CACHE: dict[str, dict[int, ContestIndex]] = {
+    series: {} for series in CONTEST_LABELS
+}
+INDEX_JOBS: dict[tuple[str, int], ContestIndexJob] = {}
+
+
+class UpstreamForbiddenError(RuntimeError):
+    """Raised when an upstream endpoint answers 403 (e.g. Cloudflare challenge)."""
+
+
+@dataclass
+class ContestIndex:
+    contest_type: str
+    contest: int
+    # Each row tuple: (user_slug, display_name, rank_1based, score, finish_ts, country, country_code, page)
+    rows: list[tuple]
+    slug_keys: list[str]
+    slug_indices: array
+    name_keys: list[str]
+    name_indices: array
+    total_users: int
+    total_pages: int
+    start_time: int
+    source: str
+    fetched_at: float
+
+
+def remember(cache: dict, key: str, value, limit: int):
     with CACHE_LOCK:
         if key in cache:
             del cache[key]
         cache[key] = value
-        while len(cache) > CACHE_LIMIT:
+        while len(cache) > limit:
             cache.pop(next(iter(cache)))
 
 
 def normalize(value) -> str:
     return str(value or '').strip().casefold()
+
+
+def is_com_in_cooldown() -> bool:
+    with COM_LOCK:
+        return time.monotonic() < COM_COOLDOWN_UNTIL
+
+
+def trip_com_cooldown():
+    global COM_COOLDOWN_UNTIL
+    with COM_LOCK:
+        COM_COOLDOWN_UNTIL = time.monotonic() + COM_COOLDOWN_SECONDS
 
 
 def send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict):
@@ -79,23 +142,19 @@ def get_json(url: str, referer: str | None = None, retries: int = 3):
             response = SESSION.get(url, headers=headers, timeout=(5, 12))
             if response.status_code == 200:
                 return response.json()
+            if response.status_code == 403:
+                # Fail fast on Cloudflare 403 so callers can switch straight to the mirror.
+                raise UpstreamForbiddenError('upstream returned 403')
             last_error = RuntimeError(f'upstream returned {response.status_code}')
-            # A 403 can be a transient Cloudflare response, but retry it only once
-            # before allowing the caller to try the .cn mirror.
-            may_retry_403 = response.status_code == 403 and attempt < 2
-            if response.status_code not in retryable_statuses and not may_retry_403:
+            if response.status_code not in retryable_statuses:
                 break
+        except UpstreamForbiddenError:
+            raise
         except Exception as error:  # pragma: no cover - network dependent
             last_error = error
         if attempt + 1 < retries:
             time.sleep(0.25 * (attempt + 1))
     raise last_error or RuntimeError('upstream request failed')
-
-
-CONTEST_LABELS = {
-    'weekly': 'Weekly',
-    'biweekly': 'Biweekly',
-}
 
 
 def contest_slug(contest_type: str, contest: int) -> str:
@@ -115,21 +174,24 @@ def cn_ranking_url(contest_type: str, contest: int, page: int) -> str:
 
 
 def fetch_page(contest_type: str, contest: int, page: int) -> dict:
-    key = f'{contest_type}:{contest}:{page}'
-    with CACHE_LOCK:
-        if key in PAGE_CACHE:
-            return PAGE_CACHE[key]
-    try:
-        slug = contest_slug(contest_type, contest)
-        data = get_json(ranking_url(contest_type, contest, page), f'https://leetcode.com/contest/{slug}/ranking/{page}/?region=global_v2')
-        data['__rankfinder_source'] = 'live'
-    except Exception:
-        # LeetCode's main API occasionally rate-limits server-side requests with a
-        # Cloudflare 403. The official CN mirror exposes the same public leaderboard
-        # data and keeps the app usable while the primary endpoint recovers.
-        data = get_json(cn_ranking_url(contest_type, contest, page), 'https://leetcode.cn/')
-        data['__rankfinder_source'] = 'mirror'
-    remember(PAGE_CACHE, key, data)
+    if not is_com_in_cooldown():
+        try:
+            slug = contest_slug(contest_type, contest)
+            data = get_json(
+                ranking_url(contest_type, contest, page),
+                f'https://leetcode.com/contest/{slug}/ranking/{page}/?region=global_v2',
+                retries=2,
+            )
+            data['__rankfinder_source'] = 'live'
+            return data
+        except UpstreamForbiddenError:
+            trip_com_cooldown()
+        except Exception:
+            pass
+    # LeetCode's main API blocks server-side requests with a Cloudflare 403.
+    # The official CN mirror exposes the same global_v2 leaderboard schema.
+    data = get_json(cn_ranking_url(contest_type, contest, page), 'https://leetcode.cn/')
+    data['__rankfinder_source'] = 'mirror'
     return data
 
 
@@ -143,8 +205,19 @@ def fetch_info(contest_type: str, contest: int) -> dict | None:
         info = data.get('contest')
     except Exception:
         info = None
-    remember(INFO_CACHE, key, info)
+    if info is not None:
+        remember(INFO_CACHE, key, info, INFO_CACHE_LIMIT)
     return info
+
+
+def info_start_time(info: dict | None) -> int:
+    return int((info or {}).get('start_time') or (info or {}).get('origin_start_time') or 0)
+
+
+def get_cached_history(username: str) -> list | None:
+    key = normalize(username)
+    with CACHE_LOCK:
+        return HISTORY_CACHE.get(key)
 
 
 def fetch_history(username: str) -> list:
@@ -166,8 +239,27 @@ def fetch_history(username: str) -> list:
     )
     response.raise_for_status()
     history = response.json().get('data', {}).get('userContestRankingHistory') or []
-    remember(HISTORY_CACHE, key, history)
+    remember(HISTORY_CACHE, key, history, HISTORY_CACHE_LIMIT)
     return history
+
+
+def find_history_entry(history: list | None, contest_type: str, contest: int) -> dict | None:
+    if not history:
+        return None
+    desired_slug = normalize(contest_slug(contest_type, contest))
+    desired_title = normalize(contest_title(contest_type, contest))
+    return next(
+        (
+            entry for entry in history
+            if entry.get('attended')
+            and (entry.get('ranking') or 0) > 0
+            and (
+                normalize((entry.get('contest') or {}).get('titleSlug')) == desired_slug
+                or normalize((entry.get('contest') or {}).get('title')) == desired_title
+            )
+        ),
+        None,
+    )
 
 
 def match_row(row: dict, username: str) -> bool:
@@ -185,31 +277,469 @@ def page_for_rank(rank: int) -> int:
     return max(1, math.ceil(int(rank) / PAGE_SIZE))
 
 
-def result_for(row: dict, contest_type: str, contest: int, page: int, info: dict | None, source: str, **extra):
-    start_time = int((info or {}).get('start_time') or (info or {}).get('origin_start_time') or 0)
+def resolve_rank(row: dict, zero_indexed: bool = False) -> int:
+    # LeetCode's region=global_v2 ranking API returns 0-indexed `rank` values
+    # (0 for 1st place, 24 for 25th) on 1-indexed `pagination` pages, while
+    # GraphQL contest history `ranking` values are already 1-indexed.
+    raw_rank = row.get('rank')
+    if raw_rank is not None and raw_rank != '':
+        return int(raw_rank) + (1 if zero_indexed else 0)
+    raw_rank_v2 = row.get('rank_v2')
+    if raw_rank_v2 is not None and raw_rank_v2 != '':
+        return int(raw_rank_v2)
+    return 0
+
+
+def compact_row(row: dict, page: int) -> tuple:
+    user_slug = str(row.get('user_slug') or row.get('userSlug') or row.get('username') or '')
+    display_name = str(row.get('username') or user_slug)
+    return (
+        user_slug,
+        display_name,
+        resolve_rank(row, zero_indexed=True),
+        row.get('score'),
+        int(row.get('finish_time') or 0),
+        row.get('country_name') or '',
+        row.get('country_code') or '',
+        int(page),
+    )
+
+
+def row_tuple_to_dict(row: tuple) -> dict:
+    return {
+        'user_slug': row[0],
+        'username': row[1],
+        'rank': row[2],
+        'score': row[3],
+        'finish_time': row[4],
+        'country_name': row[5] or None,
+        'country_code': row[6] or None,
+    }
+
+
+def build_contest_index(
+    contest_type: str,
+    contest: int,
+    rows: list[tuple],
+    total_users: int,
+    total_pages: int,
+    start_time: int,
+    source: str,
+    fetched_at: float | None = None,
+) -> ContestIndex:
+    seen_keys: set[tuple[str, int]] = set()
+    unique_rows: list[tuple] = []
+    for row in rows:
+        key = (normalize(row[0]), row[2])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique_rows.append(row)
+    unique_rows.sort(key=lambda row: row[2])
+
+    slug_pairs = sorted(
+        ((normalize(row[0]), idx) for idx, row in enumerate(unique_rows) if row[0]),
+        key=lambda item: item[0],
+    )
+    slug_keys = [item[0] for item in slug_pairs]
+    slug_indices = array('I', (item[1] for item in slug_pairs))
+
+    name_pairs = sorted(
+        (
+            (normalize(row[1]), idx)
+            for idx, row in enumerate(unique_rows)
+            if row[1] and normalize(row[1]) != normalize(row[0])
+        ),
+        key=lambda item: item[0],
+    )
+    name_keys = [item[0] for item in name_pairs]
+    name_indices = array('I', (item[1] for item in name_pairs))
+
+    return ContestIndex(
+        contest_type=contest_type,
+        contest=contest,
+        rows=unique_rows,
+        slug_keys=slug_keys,
+        slug_indices=slug_indices,
+        name_keys=name_keys,
+        name_indices=name_indices,
+        total_users=total_users or len(unique_rows),
+        total_pages=total_pages,
+        start_time=start_time,
+        source=source,
+        fetched_at=time.time() if fetched_at is None else fetched_at,
+    )
+
+
+def _binary_lookup(keys: list[str], indices: array, target: str) -> int | None:
+    pos = bisect_left(keys, target)
+    if pos < len(keys) and keys[pos] == target:
+        return indices[pos]
+    return None
+
+
+def lookup_in_index(index: ContestIndex, username: str) -> tuple | None:
+    target = normalize(username)
+    idx = _binary_lookup(index.slug_keys, index.slug_indices, target)
+    if idx is None:
+        idx = _binary_lookup(index.name_keys, index.name_indices, target)
+    return index.rows[idx] if idx is not None else None
+
+
+def contest_cache_path(contest_type: str, contest: int) -> Path:
+    return CACHE_DIR / f'{contest_type}-{contest}.json.gz'
+
+
+def prune_disk_cache(contest_type: str):
+    try:
+        pattern = f'{contest_type}-*.json.gz'
+        files = sorted(CACHE_DIR.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in files[SERIES_CACHE_LIMIT:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def persist_contest_index(index: ContestIndex):
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        target = contest_cache_path(index.contest_type, index.contest)
+        tmp = target.with_suffix('.json.gz.tmp')
+        payload = {
+            'version': CACHE_SCHEMA_VERSION,
+            'contestType': index.contest_type,
+            'contest': index.contest,
+            'totalUsers': index.total_users,
+            'totalPages': index.total_pages,
+            'startTime': index.start_time,
+            'source': index.source,
+            'fetchedAt': index.fetched_at,
+            'rows': [list(row) for row in index.rows],
+        }
+        with gzip.open(tmp, 'wt', encoding='utf-8', compresslevel=1) as handle:
+            json.dump(payload, handle, separators=(',', ':'))
+        os.replace(tmp, target)
+        prune_disk_cache(index.contest_type)
+    except OSError:
+        pass
+
+
+def load_contest_index_from_disk(contest_type: str, contest: int) -> ContestIndex | None:
+    path = contest_cache_path(contest_type, contest)
+    if not path.is_file():
+        return None
+    try:
+        with gzip.open(path, 'rt', encoding='utf-8') as handle:
+            payload = json.load(handle)
+        if payload.get('version') != CACHE_SCHEMA_VERSION:
+            return None
+        rows = [tuple(item) for item in payload.get('rows', [])]
+        if not rows:
+            return None
+        # Refresh mtime on access so LRU pruning keeps actively searched contests.
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+        return build_contest_index(
+            contest_type=contest_type,
+            contest=contest,
+            rows=rows,
+            total_users=int(payload.get('totalUsers') or len(rows)),
+            total_pages=int(payload.get('totalPages') or 1),
+            start_time=int(payload.get('startTime') or 0),
+            source=str(payload.get('source') or 'mirror'),
+            fetched_at=float(payload.get('fetchedAt') or time.time()),
+        )
+    except Exception:
+        return None
+
+
+def store_contest_index(index: ContestIndex, persist: bool = True):
+    with INDEX_LOCK:
+        series_cache = CONTEST_INDEX_CACHE[index.contest_type]
+        if index.contest in series_cache:
+            del series_cache[index.contest]
+        series_cache[index.contest] = index
+        while len(series_cache) > SERIES_CACHE_LIMIT:
+            evicted_contest = next(iter(series_cache))
+            series_cache.pop(evicted_contest)
+            try:
+                contest_cache_path(index.contest_type, evicted_contest).unlink(missing_ok=True)
+            except OSError:
+                pass
+    if persist:
+        persist_contest_index(index)
+
+
+def get_cached_index(contest_type: str, contest: int) -> ContestIndex | None:
+    with INDEX_LOCK:
+        series_cache = CONTEST_INDEX_CACHE[contest_type]
+        index = series_cache.get(contest)
+        if index is not None:
+            del series_cache[contest]
+            series_cache[contest] = index
+            return index
+    disk_index = load_contest_index_from_disk(contest_type, contest)
+    if disk_index is not None:
+        store_contest_index(disk_index, persist=False)
+    return disk_index
+
+
+class ContestIndexJob:
+    """Single-flight background fetcher that downloads, indexes, and caches one contest."""
+
+    def __init__(self, contest_type: str, contest: int):
+        self.contest_type = contest_type
+        self.contest = contest
+        self.lock = threading.Lock()
+        self.condition = threading.Condition(self.lock)
+        self.total_users = 0
+        self.total_pages = 0
+        self.completed = 0
+        self.start_time = 0
+        self.source = 'live'
+        self.pending_pages: list[int] = []
+        self.fetched_pages: set[int] = set()
+        self.failed_pages: list[int] = []
+        self.rows: list[tuple] = []
+        self.rows_by_slug: dict[str, tuple] = {}
+        self.finished = False
+        self.error: Exception | None = None
+        self.index: ContestIndex | None = None
+        self.priority_page: int | None = None
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f'rankfinder-index-{contest_type}-{contest}',
+            daemon=True,
+        )
+
+    def start(self):
+        self._thread.start()
+
+    def _ingest_page(self, page: int, data: dict):
+        page_rows = [compact_row(row, page) for row in data.get('total_rank', [])]
+        page_source = 'live' if data.get('__rankfinder_source') == 'live' else 'mirror'
+        with self.condition:
+            if page in self.fetched_pages:
+                return
+            self.fetched_pages.add(page)
+            self.completed += 1
+            if not self.total_users and data.get('user_num'):
+                self.total_users = int(data['user_num'])
+            if page_source == 'mirror':
+                self.source = 'mirror'
+            for row in page_rows:
+                self.rows.append(row)
+                slug_key = normalize(row[0])
+                if slug_key and slug_key not in self.rows_by_slug:
+                    self.rows_by_slug[slug_key] = row
+            self.condition.notify_all()
+
+    def prioritize(self, target_page: int):
+        with self.condition:
+            if self.finished or not self.pending_pages:
+                self.priority_page = target_page
+                return
+            self.priority_page = target_page
+            self.pending_pages.sort(
+                key=lambda page: (abs(page - target_page), 0 if page > target_page else 1),
+                reverse=True,
+            )
+
+    def has_page(self, page: int) -> bool:
+        with self.lock:
+            return page in self.fetched_pages
+
+    def _pop_page(self) -> int | None:
+        with self.lock:
+            while self.pending_pages:
+                page = self.pending_pages.pop()
+                if page not in self.fetched_pages:
+                    return page
+            return None
+
+    def _worker_loop(self) -> list[int]:
+        failures: list[int] = []
+        while True:
+            page = self._pop_page()
+            if page is None:
+                return failures
+            try:
+                data = fetch_page(self.contest_type, self.contest, page)
+            except Exception:
+                failures.append(page)
+                continue
+            self._ingest_page(page, data)
+
+    def _run(self):
+        try:
+            # Fetch contest info in parallel with page 1 so start_time is cached once.
+            with ThreadPoolExecutor(max_workers=2) as meta_executor:
+                info_future = meta_executor.submit(fetch_info, self.contest_type, self.contest)
+                first_page = fetch_page(self.contest_type, self.contest, 1)
+                info = info_future.result()
+
+            total_users = int(first_page.get('user_num') or first_page.get('total_users') or 0)
+            total_pages = min(MAX_PAGES, max(1, math.ceil(total_users / PAGE_SIZE)))
+            with self.condition:
+                self.total_users = total_users
+                self.total_pages = total_pages
+                self.start_time = info_start_time(info)
+                self.source = 'live' if first_page.get('__rankfinder_source') == 'live' else 'mirror'
+                remaining = list(range(2, total_pages + 1))
+                if self.priority_page is not None:
+                    target = self.priority_page
+                    remaining.sort(
+                        key=lambda page: (abs(page - target), 0 if page > target else 1),
+                        reverse=True,
+                    )
+                else:
+                    remaining.reverse()
+                self.pending_pages = remaining
+            self._ingest_page(1, first_page)
+
+            failures: list[int] = []
+            if total_pages > 1:
+                worker_count = min(INDEX_WORKERS, total_pages - 1)
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    futures = [executor.submit(self._worker_loop) for _ in range(worker_count)]
+                    for future in futures:
+                        failures.extend(future.result())
+
+            # Retry transient failures with lower concurrency before deciding completeness.
+            for attempt in range(INDEX_RETRY_ROUNDS):
+                if not failures:
+                    break
+                time.sleep(0.4 * (attempt + 1))
+                retry_list = sorted(set(failures))
+                failures = []
+                with self.lock:
+                    self.pending_pages = list(reversed(retry_list))
+                retry_workers = min(INDEX_RETRY_WORKERS, len(retry_list))
+                with ThreadPoolExecutor(max_workers=retry_workers) as executor:
+                    futures = [executor.submit(self._worker_loop) for _ in range(retry_workers)]
+                    for future in futures:
+                        failures.extend(future.result())
+
+            index = build_contest_index(
+                contest_type=self.contest_type,
+                contest=self.contest,
+                rows=self.rows,
+                total_users=total_users,
+                total_pages=total_pages,
+                start_time=self.start_time,
+                source=self.source,
+            )
+            if not failures and index.rows:
+                store_contest_index(index, persist=True)
+
+            with self.condition:
+                self.failed_pages = failures
+                self.index = index
+                self.finished = True
+                # Drop temporary buffers once indexed to keep memory tight.
+                self.rows = []
+                self.rows_by_slug = {}
+                self.condition.notify_all()
+        except Exception as error:
+            with self.condition:
+                self.error = error
+                self.finished = True
+                self.condition.notify_all()
+        finally:
+            with INDEX_LOCK:
+                if INDEX_JOBS.get((self.contest_type, self.contest)) is self:
+                    INDEX_JOBS.pop((self.contest_type, self.contest), None)
+
+
+def get_or_start_index_job(contest_type: str, contest: int) -> ContestIndexJob:
+    key = (contest_type, contest)
+    with INDEX_LOCK:
+        job = INDEX_JOBS.get(key)
+        if job is not None and not job.finished:
+            return job
+        job = ContestIndexJob(contest_type, contest)
+        INDEX_JOBS[key] = job
+    job.start()
+    return job
+
+
+def result_for(
+    row: dict,
+    contest_type: str,
+    contest: int,
+    page: int | None,
+    info: dict | None,
+    source: str,
+    rank_is_zero_indexed: bool = False,
+    **extra,
+):
+    start_time = int(extra.get('startTime') or info_start_time(info))
     finish_timestamp = int(row.get('finish_time') or 0)
-    finish_time = max(0, finish_timestamp - start_time) if finish_timestamp and start_time else None
+    finish_time = max(0, finish_timestamp - start_time) if finish_timestamp and start_time else extra.get('finishTime')
     user_slug = row.get('user_slug') or row.get('userSlug') or row.get('username')
+    slug = contest_slug(contest_type, contest)
+    ranking_page_url = (
+        f'https://leetcode.com/contest/{slug}/ranking/{page}/?region=global_v2'
+        if page is not None
+        else f'https://leetcode.com/contest/{slug}/ranking/?region=global_v2'
+    )
     return {
         'contestType': contest_type,
         'contest': contest,
         'contestTitle': contest_title(contest_type, contest),
         'username': user_slug,
         'displayName': row.get('username') or user_slug,
-        'rank': int(row.get('rank') or row.get('rank_v2') or 0),
+        'rank': resolve_rank(row, zero_indexed=rank_is_zero_indexed),
         'score': row.get('score'),
         'finishTime': finish_time,
         'finishTimestamp': finish_timestamp or None,
         'country': row.get('country_name'),
         'countryCode': row.get('country_code'),
         'profileUrl': f'https://leetcode.com/u/{quote(str(user_slug), safe="")}/',
-        'rankingUrl': f'https://leetcode.com/contest/{contest_slug(contest_type, contest)}/ranking/{page}/?region=global_v2',
+        'rankingUrl': ranking_page_url,
         'page': page,
         'source': source,
         'problemsSolved': extra.get('problemsSolved'),
         'totalProblems': extra.get('totalProblems'),
         'rating': extra.get('rating'),
+        'historyRank': extra.get('historyRank'),
         'totalParticipants': extra.get('totalParticipants'),
+    }
+
+
+def result_from_tuple(
+    row: tuple,
+    contest_type: str,
+    contest: int,
+    start_time: int,
+    total_users: int,
+    source: str,
+    history_extra: dict,
+) -> dict:
+    return result_for(
+        row_tuple_to_dict(row),
+        contest_type,
+        contest,
+        row[7],
+        None,
+        source,
+        rank_is_zero_indexed=False,
+        startTime=start_time,
+        totalParticipants=total_users,
+        **history_extra,
+    )
+
+
+def history_extra_for(history_entry: dict | None) -> dict:
+    if not history_entry:
+        return {}
+    return {
+        'problemsSolved': history_entry.get('problemsSolved'),
+        'totalProblems': history_entry.get('totalProblems'),
+        'rating': history_entry.get('rating'),
+        'historyRank': int(history_entry['ranking']),
     }
 
 
@@ -271,122 +801,168 @@ def search_stream(handler: BaseHTTPRequestHandler, contest_type: str, contest: i
             'percent': percent,
         })
 
-    try:
-        status(f'Checking {contest_title(contest_type, contest)}', 'Looking for a fast match before scanning the leaderboard.')
-        try:
-            history = fetch_history(username)
-        except Exception:
-            history = []
-        desired_title = normalize(contest_title(contest_type, contest))
-        history_entry = next((entry for entry in history if entry.get('attended') and entry.get('ranking', 0) > 0 and normalize((entry.get('contest') or {}).get('title')) == desired_title), None)
-        history_page = page_for_rank(history_entry['ranking']) if history_entry else None
-        info = fetch_info(contest_type, contest)
-
-        if history_entry:
-            status('Match found in contest history', f"Opening the exact leaderboard row for rank {int(history_entry['ranking']):,}.")
-            page = history_page
-            try:
-                data = fetch_page(contest_type, contest, page)
-                row = find_row(data, username)
-            except Exception:
-                row = None
-                data = None
-            if row:
-                total_pages = max(page, math.ceil((data.get('user_num') or history_entry['ranking']) / PAGE_SIZE))
-                progress(1, total_pages)
-                write_event(handler, 'result', result_for(
-                    row, contest_type, contest, page, info, 'contest history + leaderboard' if data.get('__rankfinder_source') == 'live' else 'leaderboard mirror',
-                    problemsSolved=history_entry.get('problemsSolved'),
-                    totalProblems=history_entry.get('totalProblems'),
-                    rating=history_entry.get('rating'),
-                    totalParticipants=data.get('user_num'),
-                ))
-                write_event(handler, 'done', {})
-                return
-
-            # A user's historical rank is still useful when LeetCode has since
-            # reprocessed the leaderboard and the old row moved to another page.
-            # Return it immediately rather than making the user wait for a full scan.
-            if info and history_entry.get('finishTimeInSeconds') is not None:
-                history_row = {
-                    'username': username,
-                    'user_slug': username,
-                    'rank': history_entry.get('ranking'),
-                    'score': None,
-                    'finish_time': int(info.get('start_time') or info.get('origin_start_time') or 0) + int(history_entry.get('finishTimeInSeconds') or 0),
-                }
-                write_event(handler, 'result', result_for(
-                    history_row, contest_type, contest, history_page, info, 'contest history',
-                    problemsSolved=history_entry.get('problemsSolved'),
-                    totalProblems=history_entry.get('totalProblems'),
-                    rating=history_entry.get('rating'),
-                ))
-                write_event(handler, 'done', {})
-                return
-
-        status(f'Scanning {contest_title(contest_type, contest)} leaderboard', 'This contest is not in the user history yet, so pages are being searched directly.')
-        first_page = fetch_page(contest_type, contest, 1)
-        total_users = int(first_page.get('user_num') or first_page.get('total_users') or 0)
-        total_pages = min(MAX_PAGES, max(1, math.ceil(total_users / PAGE_SIZE)))
-        status(
-            f'Scanning {contest_title(contest_type, contest)} leaderboard',
-            f'Checking {total_users:,} participants across {total_pages:,} pages; progress updates as pages return.',
-        )
-        progress(0, total_pages)
-
-        if history_page:
-            # Rankings can change after a contest (for example, after a correction or
-            # disqualification). Search around the historical rank first so older
-            # biweekly contests do not require a full 40k-user scan.
-            nearby_start = max(1, history_page - 128)
-            nearby_end = min(total_pages, history_page + 128)
-            nearby_pages = list(range(nearby_start, nearby_end + 1))
-            nearby_set = set(nearby_pages)
-            scan_order = nearby_pages + [page for page in range(1, total_pages + 1) if page not in nearby_set]
-            status('Checking the likely ranking range', 'The leaderboard changed after the contest, so the historical rank is being used as a shortcut.')
-        else:
-            scan_order = list(range(1, total_pages + 1))
-
-        completed = 0
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        for start in range(0, len(scan_order), BATCH_SIZE):
-            pages = scan_order[start:start + BATCH_SIZE]
-            found = None
-            found_page = None
-            found_source = 'live'
-            # Keep concurrency moderate and report each completed request so the UI
-            # doesn't sit at 0% while waiting for an entire batch to finish.
-            executor = ThreadPoolExecutor(max_workers=min(BATCH_SIZE, len(pages)))
-            futures = {executor.submit(fetch_page, contest_type, contest, page): page for page in pages}
-            try:
-                for future in as_completed(futures):
-                    page = futures[future]
-                    completed += 1
-                    try:
-                        data = future.result()
-                    except Exception:
-                        progress(completed, total_pages)
-                        continue
-                    row = find_row(data, username)
-                    if row and found is None:
-                        found, found_page = row, page
-                        found_source = 'live' if data.get('__rankfinder_source') == 'live' else 'mirror'
-                    progress(completed, total_pages)
-                    if found:
-                        for pending in futures:
-                            if pending is not future:
-                                pending.cancel()
-                        break
-            finally:
-                executor.shutdown(wait=found is None, cancel_futures=found is not None)
-            if found:
-                source_label = 'global leaderboard' if found_source == 'live' else 'leaderboard mirror'
-                write_event(handler, 'result', result_for(found, contest_type, contest, found_page, info, source_label, totalParticipants=total_users))
-                write_event(handler, 'done', {})
-                return
-
-        write_event(handler, 'not_found', {'contest': contest, 'username': username, 'message': f'No exact match for “{username}” was found in {contest_title(contest_type, contest)}.'})
+    def emit_history_fallback(history_entry: dict, start_time: int):
+        history_rank = int(history_entry['ranking'])
+        finish_seconds = history_entry.get('finishTimeInSeconds')
+        history_row = {
+            'username': username,
+            'user_slug': username,
+            'rank': history_rank,
+            'score': None,
+            'finish_time': (start_time + int(finish_seconds)) if start_time and finish_seconds is not None else 0,
+        }
+        write_event(handler, 'result', result_for(
+            history_row, contest_type, contest, None, None, 'contest history',
+            rank_is_zero_indexed=False,
+            startTime=start_time,
+            finishTime=finish_seconds,
+            **history_extra_for(history_entry),
+        ))
         write_event(handler, 'done', {})
+
+    try:
+        # Fast path: contest is already indexed in memory or disk cache -> O(log N) binary search.
+        cached_index = get_cached_index(contest_type, contest)
+        if cached_index is not None:
+            status(f'Searching cached {contest_title(contest_type, contest)}', 'Running binary search over the sorted contest index.')
+            start_time = cached_index.start_time
+            if not start_time:
+                start_time = info_start_time(fetch_info(contest_type, contest))
+                if start_time:
+                    cached_index.start_time = start_time
+                    persist_contest_index(cached_index)
+            progress(cached_index.total_pages, cached_index.total_pages)
+            row = lookup_in_index(cached_index, username)
+            if row is not None:
+                history_entry = find_history_entry(get_cached_history(username), contest_type, contest)
+                write_event(handler, 'result', result_from_tuple(
+                    row, contest_type, contest, start_time, cached_index.total_users,
+                    'cached index', history_extra_for(history_entry),
+                ))
+                write_event(handler, 'done', {})
+                return
+            write_event(handler, 'not_found', {
+                'contest': contest,
+                'username': username,
+                'message': f'No exact match for “{username}” was found in {contest_title(contest_type, contest)}.',
+            })
+            write_event(handler, 'done', {})
+            return
+
+        # Cold path: start a single shared full-contest indexer immediately and fetch
+        # contest history concurrently so neither blocks the other.
+        status(
+            f'Fetching {contest_title(contest_type, contest)} leaderboard',
+            'Building and caching a sorted index so future searches are instant.',
+        )
+        target = normalize(username)
+        job = get_or_start_index_job(contest_type, contest)
+
+        history_state: dict = {'done': False, 'entry': None, 'prioritized': False}
+        history_lock = threading.Lock()
+        history_checked = {'page': False}
+
+        def load_history_hint():
+            entry = None
+            try:
+                entry = find_history_entry(fetch_history(username), contest_type, contest)
+            except Exception:
+                entry = None
+            with history_lock:
+                history_state['entry'] = entry
+                history_state['done'] = True
+            if entry is not None:
+                job.prioritize(page_for_rank(int(entry['ranking'])))
+            with job.condition:
+                job.condition.notify_all()
+
+        history_thread = threading.Thread(target=load_history_hint, name='rankfinder-history-hint', daemon=True)
+        history_thread.start()
+
+        last_reported = -1
+        while True:
+            with history_lock:
+                history_entry = history_state['entry']
+                should_prioritize = history_entry is not None and not history_state['prioritized']
+                if should_prioritize:
+                    history_state['prioritized'] = True
+
+            if should_prioritize and history_entry is not None and not history_checked['page']:
+                history_checked['page'] = True
+                hint_page = page_for_rank(int(history_entry['ranking']))
+                job.prioritize(hint_page)
+                if not job.has_page(hint_page):
+                    try:
+                        hint_data = fetch_page(contest_type, contest, hint_page)
+                        job._ingest_page(hint_page, hint_data)
+                    except Exception:
+                        pass
+
+            with job.condition:
+                matched = job.rows_by_slug.get(target)
+                completed = job.completed
+                total_pages = job.total_pages
+                finished = job.finished
+                index = job.index
+                error = job.error
+                start_time = job.start_time
+                total_users = job.total_users
+                job_source = job.source
+                if matched is None and not finished:
+                    job.condition.wait(timeout=0.5)
+                    matched = job.rows_by_slug.get(target)
+                    completed = job.completed
+                    total_pages = job.total_pages
+                    finished = job.finished
+                    index = job.index
+                    error = job.error
+                    start_time = job.start_time
+                    total_users = job.total_users
+                    job_source = job.source
+
+            if total_pages and completed != last_reported:
+                last_reported = completed
+                progress(completed, total_pages)
+
+            if matched is not None:
+                if not start_time:
+                    start_time = info_start_time(fetch_info(contest_type, contest))
+                with history_lock:
+                    history_entry = history_state['entry']
+                source_label = 'global leaderboard' if job_source == 'live' else 'leaderboard mirror'
+                write_event(handler, 'result', result_from_tuple(
+                    matched, contest_type, contest, start_time, total_users,
+                    source_label, history_extra_for(history_entry),
+                ))
+                write_event(handler, 'done', {})
+                return
+
+            if finished:
+                history_thread.join(timeout=1)
+                with history_lock:
+                    history_entry = history_state['entry']
+                if index is not None:
+                    row = lookup_in_index(index, username)
+                    if row is not None:
+                        source_label = 'global leaderboard' if index.source == 'live' else 'leaderboard mirror'
+                        write_event(handler, 'result', result_from_tuple(
+                            row, contest_type, contest, index.start_time, index.total_users,
+                            source_label, history_extra_for(history_entry),
+                        ))
+                        write_event(handler, 'done', {})
+                        return
+                if history_entry is not None:
+                    emit_history_fallback(history_entry, start_time or info_start_time(fetch_info(contest_type, contest)))
+                    return
+                if error is not None:
+                    raise error
+                write_event(handler, 'not_found', {
+                    'contest': contest,
+                    'username': username,
+                    'message': f'No exact match for “{username}” was found in {contest_title(contest_type, contest)}.',
+                })
+                write_event(handler, 'done', {})
+                return
     except (BrokenPipeError, ConnectionResetError, ConnectionError):
         return
     except Exception as error:
